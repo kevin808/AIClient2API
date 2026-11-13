@@ -54,6 +54,8 @@ export const PROVIDER_MODELS = {
         'gemini-3.8-flash',
     ],
     'gemini-antigravity': [
+        'gemini-4-argon',
+        'gemini-4-argon-high',
         'gemini-3-flash',
         'gemini-3.5-flash-low',
         'gemini-3.5-flash-high',
@@ -102,6 +104,7 @@ export const PROVIDER_MODELS = {
     'openai-custom': [],
     'atlascloud': [],
     'qiniu': [],
+    'apimart': [],
     'fenno': [],
     'openaiResponses-custom': [],
     'openai-qwen-oauth': [
@@ -139,12 +142,12 @@ export const PROVIDER_MODELS = {
         'minimax-m2.5',
     ],
     'openai-codex-oauth': [
-        'gpt-5.5',
+        'gpt-5.6-sol',
+        'gpt-6.1-terra',
         'gpt-6-astra',
         'gpt-6-sol',
         'gpt-6.1-sol',
         'gpt-6-luna',
-        'gpt-5.6-sol',
         'gpt-5.6-terra',
         'gpt-5.6-luna',
         'gpt-image-2',
@@ -195,6 +198,7 @@ export const MANAGED_MODEL_LIST_PROVIDERS = [
     'claude-custom',
     'atlascloud',
     'qiniu',
+    'apimart',
     'fenno',
     'github-copilot'
 ];
