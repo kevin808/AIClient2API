@@ -6,31 +6,31 @@ import * as http from 'http';
 import * as https from 'https';
 import * as crypto from 'crypto';
 import { promises as fs } from 'fs';
-import * as path from 'path';
-import * as os from 'os';
 import * as readline from 'readline';
 import { v4 as uuidv4 } from 'uuid';
 import open from 'open';
 import { configureTLSSidecar } from '../../utils/proxy-utils.js';
 import { formatExpiryTime, isRetryableNetworkError, formatExpiryLog, getRetryAfterMs, normalizeProviderErrorMessage } from '../../utils/common.js';
 import { getProviderModels } from '../provider-models.js';
+import { getModelDefaultSpec, PROVIDER_MODEL_SPECS } from '../model-specs.js';
 import { handleGeminiAntigravityOAuth } from '../../auth/oauth-handlers.js';
 import { getProxyConfigForProvider, getGoogleAuthProxyConfig, isTLSSidecarEnabledForProvider } from '../../utils/proxy-utils.js';
 import { cleanJsonSchemaProperties } from '../../converters/utils.js';
 import { getProviderPoolManager } from '../../services/service-manager.js';
 import { MODEL_PROVIDER } from '../../utils/common.js';
 import { normalizeAntigravityToolConfig } from './antigravity-tool-config.js';
-import { getQuotaRecoveryTime, isQuotaExhaustedError } from './quota-recovery.js';
+import { hasSharedGeminiQuota, parseAntigravityQuotaWindows } from './antigravity-quota.js';
+import { getQuotaRecoveryTime, isQuotaExhaustedError, isTosViolationError } from './quota-recovery.js';
+import { assertAntigravityCredentialActive, getAntigravityCredentialPath, pauseAntigravityCredential } from './antigravity-credential-guard.js';
 
 // --- Constants ---
-const CREDENTIALS_DIR = '.antigravity';
-const CREDENTIALS_FILE = 'oauth_creds.json';
 
 // Base URLs
 const ANTIGRAVITY_BASE_URL_DAILY = 'https://daily-cloudcode-pa.googleapis.com';
 const ANTIGRAVITY_BASE_URL_PROD = 'https://cloudcode-pa.googleapis.com';
 
 const ANTIGRAVITY_API_VERSION = 'v1internal';
+const ANTIGRAVITY_QUOTA_TTL_MS = 45_000;
 // Local free-tier compatibility policy and upstream references:
 // docs/ANTIGRAVITY_FREE_TIER_MODELS.md (not an exhaustive upstream entitlement list).
 const ANTIGRAVITY_FREE_TIER_MODELS = new Set([
@@ -40,9 +40,26 @@ const ANTIGRAVITY_FREE_TIER_MODELS = new Set([
 ]);
 const OAUTH_CLIENT_ID = '1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com';
 const OAUTH_CLIENT_SECRET = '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';
-const DEFAULT_USER_AGENT = 'antigravity/2.8.1 darwin/arm64';
-// Argon is available through the CLI/App, not the IDE client.
-const ANTIGRAVITY_CLI_USER_AGENT = 'antigravity/cli/1.4.2 darwin/arm64';
+// CLI sample recorded in decode/antigravity/接口手册.md §2.2c.
+const ANTIGRAVITY_CLI_VERSION = '1.5.16';
+const ANTIGRAVITY_CLI_METADATA = Object.freeze({
+    ide_type: 'ANTIGRAVITY',
+    ide_version: ANTIGRAVITY_CLI_VERSION,
+    platform: 'LINUX_AMD64',
+    ide_name: 'Antigravity CLI'
+});
+const ANTIGRAVITY_CLI_UA_PREFIX = `antigravity/cli/${ANTIGRAVITY_CLI_VERSION} (aidev_client; os_type=linux; arch=amd64; cl=1030252320; auth_method=`;
+const ANTIGRAVITY_STREAM_TAIL_GRACE_MS = 1000;
+
+function readAntigravityAuthMethod(credentials) {
+    const method = credentials?.auth_method;
+    return typeof method === 'string' && /^[a-z][a-z0-9_-]{0,31}$/i.test(method) ? method : undefined;
+}
+
+function hasAntigravityFinishReason(candidate) {
+    const reason = candidate?.finishReason;
+    return typeof reason === 'string' && reason.trim() !== '' && reason !== 'FINISH_REASON_UNSPECIFIED';
+}
 const REFRESH_SKEW = 3000; // 3000秒（50分钟）提前刷新Token
 
 const ANTIGRAVITY_SYSTEM_PROMPT = `You are Antigravity, a powerful agentic AI coding assistant designed by the Google Deepmind team working on Advanced Agentic Coding.You are pair programming with a USER to solve their coding task. The task may require creating a new codebase, modifying or debugging an existing codebase, or simply answering a question.**Absolute paths only****Proactiveness**`;
@@ -72,6 +89,9 @@ const ANTIGRAVITY_MODELS = getProviderModels(MODEL_PROVIDER.ANTIGRAVITY);
 
 const ANTIGRAVITY_CLIENT_TO_UPSTREAM_MODEL = {
     'gemini-4-argon': 'gemini-4-argon-medium',
+    'gemini-4-carbon': 'gemini-4-carbon-medium',
+    'gemini-4-hydrogen': 'gemini-4-hydrogen-medium',
+    'gemini-4-neon': 'gemini-4-neon-medium',
     'gemini-3.1-pro-high': 'gemini-pro-agent',
     'gemini-3.1-pro-preview': 'gemini-pro-agent',
     'gemini-3.5-flash-high': 'gemini-3.5-flash-low',
@@ -83,17 +103,23 @@ const ANTIGRAVITY_CLIENT_TO_UPSTREAM_MODEL = {
     'gemini-3.8-flash-medium': 'gemini-3.8-flash-low',
 };
 
-const ANTIGRAVITY_UPSTREAM_TO_CLIENT_MODELS = {
-    'gemini-4-argon-medium': ['gemini-4-argon'],
-    'gemini-pro-agent': ['gemini-3.1-pro-high', 'gemini-3.1-pro-preview'],
-    'gemini-3.6-flash-low': ['gemini-3.6-flash', 'gemini-3.6-flash-low', 'gemini-3.6-flash-medium'],
-    'gemini-3.7-flash-low': ['gemini-3.7-flash', 'gemini-3.7-flash-low', 'gemini-3.7-flash-medium'],
-    'gemini-3.8-flash-low': ['gemini-3.8-flash', 'gemini-3.8-flash-low', 'gemini-3.8-flash-medium'],
-};
-
 const ANTIGRAVITY_CLIENT_MODEL_THINKING_LEVEL = {
     'gemini-4-argon': 'medium',
+    'gemini-4-argon-low': 'low',
     'gemini-4-argon-high': 'high',
+    'gemini-4-carbon': 'medium',
+    'gemini-4-carbon-low': 'low',
+    'gemini-4-carbon-high': 'high',
+    'gemini-4-hydrogen': 'medium',
+    'gemini-4-hydrogen-low': 'low',
+    'gemini-4-hydrogen-high': 'high',
+    'gemini-4-hydrogen-xhigh': 'xhigh',
+    'gemini-4-hydrogen-tiered-high': 'high',
+    'gemini-4-hydrogen-tiered-xhigh': 'xhigh',
+    'gemini-4-neon': 'medium',
+    'gemini-4-neon-low': 'low',
+    'gemini-4-neon-high': 'high',
+    'gemini-4-neon-xhigh': 'xhigh',
     'gemini-pro-agent': 'high',
     'gemini-3.1-pro-high': 'high',
     'gemini-3.1-pro-preview': 'high',
@@ -114,96 +140,7 @@ const ANTIGRAVITY_CLIENT_MODEL_THINKING_LEVEL = {
     'gemini-3.8-flash-low': 'low'
 };
 
-const ANTIGRAVITY_MODEL_METADATA = {
-    'gemini-4-argon-medium': {
-        thinking: { levels: ['low', 'medium', 'high'] }
-    },
-    'gemini-4-argon-high': {
-        thinking: { levels: ['low', 'medium', 'high'] }
-    },
-    'claude-opus-4-6-thinking': {
-        maxOutputTokens: 64000,
-        thinking: { min: 1024, max: 64000, zeroAllowed: true, dynamicAllowed: true }
-    },
-    'claude-sonnet-4-6': {
-        maxOutputTokens: 64000,
-        thinking: { min: 1024, max: 64000, zeroAllowed: true, dynamicAllowed: true }
-    },
-    'gemini-3-flash': {
-        maxOutputTokens: 65536,
-        thinking: { min: 128, max: 32768, dynamicAllowed: true, levels: ['minimal', 'low', 'medium', 'high'] }
-    },
-    'gemini-3-pro-high': {
-        maxOutputTokens: 65535,
-        thinking: { min: 128, max: 32768, dynamicAllowed: true, levels: ['low', 'high'] }
-    },
-    'gemini-3-pro-low': {
-        maxOutputTokens: 65535,
-        thinking: { min: 128, max: 32768, dynamicAllowed: true, levels: ['low', 'high'] }
-    },
-    'gemini-3.1-flash-image': {
-        thinking: { min: 128, max: 32768, dynamicAllowed: true, levels: ['minimal', 'high'] }
-    },
-    'gemini-pro-agent': {
-        maxOutputTokens: 65535,
-        thinking: { min: 1, max: 65535, dynamicAllowed: true, levels: ['low', 'medium', 'high'] }
-    },
-    'gemini-3.1-pro-high': {
-        maxOutputTokens: 65535,
-        thinking: { min: 1, max: 65535, dynamicAllowed: true, levels: ['low', 'medium', 'high'] }
-    },
-    'gemini-3.1-pro-low': {
-        maxOutputTokens: 65535,
-        thinking: { min: 1, max: 65535, dynamicAllowed: true, levels: ['low', 'medium', 'high'] }
-    },
-    'gpt-oss-120b-medium': {
-        maxOutputTokens: 32768
-    },
-    'gemini-3.1-flash-lite': {
-        maxOutputTokens: 65535,
-        thinking: { min: 1, max: 65535, zeroAllowed: true, dynamicAllowed: true, levels: ['minimal', 'low', 'medium', 'high'] }
-    },
-    'gemini-3.5-flash-low': {
-        maxOutputTokens: 65535,
-        thinking: { min: 1, max: 65535, dynamicAllowed: true, levels: ['low', 'medium', 'high'] }
-    },
-    'gemini-3.6-flash-low': {
-        maxOutputTokens: 65535,
-        thinking: { min: 1, max: 65535, dynamicAllowed: true, levels: ['low', 'medium', 'high'] }
-    },
-    'gemini-3.6-flash-medium': {
-        maxOutputTokens: 65535,
-        thinking: { min: 1, max: 65535, dynamicAllowed: true, levels: ['low', 'medium', 'high'] }
-    },
-    'gemini-3.6-flash-high': {
-        maxOutputTokens: 65535,
-        thinking: { min: 1, max: 65535, dynamicAllowed: true, levels: ['low', 'medium', 'high'] }
-    },
-    'gemini-3.7-flash-low': {
-        maxOutputTokens: 65535,
-        thinking: { min: 1, max: 65535, dynamicAllowed: true, levels: ['low', 'medium', 'high'] }
-    },
-    'gemini-3.7-flash-medium': {
-        maxOutputTokens: 65535,
-        thinking: { min: 1, max: 65535, dynamicAllowed: true, levels: ['low', 'medium', 'high'] }
-    },
-    'gemini-3.7-flash-high': {
-        maxOutputTokens: 65535,
-        thinking: { min: 1, max: 65535, dynamicAllowed: true, levels: ['low', 'medium', 'high'] }
-    },
-    'gemini-3.8-flash-low': {
-        maxOutputTokens: 65535,
-        thinking: { min: 1, max: 65535, dynamicAllowed: true, levels: ['low', 'medium', 'high'] }
-    },
-    'gemini-3.8-flash-medium': {
-        maxOutputTokens: 65535,
-        thinking: { min: 1, max: 65535, dynamicAllowed: true, levels: ['low', 'medium', 'high'] }
-    },
-    'gemini-3.8-flash-high': {
-        maxOutputTokens: 65535,
-        thinking: { min: 1, max: 65535, dynamicAllowed: true, levels: ['low', 'medium', 'high'] }
-    }
-};
+const ANTIGRAVITY_MODEL_METADATA = PROVIDER_MODEL_SPECS[MODEL_PROVIDER.ANTIGRAVITY]?.exact || {};
 
 function normalizeAntigravityModelId(modelName) {
     if (!modelName || typeof modelName !== 'string') return '';
@@ -229,13 +166,6 @@ export function resolveAntigravityUpstreamModel(modelName) {
     return ANTIGRAVITY_CLIENT_TO_UPSTREAM_MODEL[baseModel] || baseModel;
 }
 
-function getAntigravityRequestUserAgent(modelName, userAgent) {
-    if (resolveAntigravityUpstreamModel(modelName).startsWith('gemini-4-argon')) {
-        return userAgent?.startsWith('antigravity/cli/') ? userAgent : ANTIGRAVITY_CLI_USER_AGENT;
-    }
-    return userAgent;
-}
-
 // Requests are authorized by their upstream target, not by the exposed alias.
 // Keep the client model intact when building payloads so Medium retains its thinking level.
 export function isAntigravityModelRetired(modelName, now = Date.now(), tierId) {
@@ -249,35 +179,47 @@ export function isAntigravityModelListed(modelName, tierId) {
     return tierId !== 'free-tier' || ANTIGRAVITY_FREE_TIER_MODELS.has(stripModelSuffix(modelName));
 }
 
-function expandAntigravityClientModels(upstreamModel) {
+export function expandAntigravityClientModels(upstreamModel, { includeUnlisted = false } = {}) {
     const baseModel = stripModelSuffix(upstreamModel);
     if (!baseModel) return [];
-    const out = [];
-    const push = (modelId) => {
-        if (modelId && !out.includes(modelId)) out.push(modelId);
-    };
+    const resolvedModel = resolveAntigravityUpstreamModel(baseModel);
 
-    if (baseModel.startsWith('claude-')) {
-        push(`gemini-${baseModel}`);
-        return out;
+    if (resolvedModel.startsWith('claude-')) {
+        return [`gemini-${resolvedModel}`];
     }
 
-    let exposedAlias = false;
-    for (const alias of ANTIGRAVITY_UPSTREAM_TO_CLIENT_MODELS[baseModel] || []) {
-        if (ANTIGRAVITY_MODELS.includes(alias)) {
-            push(alias);
-            exposedAlias = true;
-        }
+    // Derive the reverse mapping from the request mapping so discovery and quota
+    // display cannot drift when a new client alias is added.
+    const aliases = ANTIGRAVITY_MODELS.filter(modelId =>
+        resolveAntigravityUpstreamModel(modelId) === resolvedModel
+    );
+    if (aliases.length > 0) return aliases;
+    if (ANTIGRAVITY_MODEL_METADATA[baseModel]) return [baseModel];
+
+    // Usage is authoritative for public models even before the local catalog is
+    // updated. Keep internal chat_*/tab_* entries out of the quota page.
+    if (includeUnlisted && /^(gemini-|claude-|gpt-)/.test(baseModel)) {
+        return [baseModel];
     }
-    if (ANTIGRAVITY_MODELS.includes(baseModel) || (!exposedAlias && ANTIGRAVITY_MODEL_METADATA[baseModel])) {
-        push(baseModel);
-    }
-    return out;
+    return [];
 }
 
 function getAntigravityModelMetadata(modelName) {
     const upstreamModel = resolveAntigravityUpstreamModel(modelName);
-    return ANTIGRAVITY_MODEL_METADATA[upstreamModel] || ANTIGRAVITY_MODEL_METADATA[stripModelSuffix(modelName)] || null;
+    const normalizedUpstream = (upstreamModel || '').toLowerCase();
+    const normalizedBase = stripModelSuffix(modelName).toLowerCase();
+
+    const exact = ANTIGRAVITY_MODEL_METADATA[normalizedUpstream] || ANTIGRAVITY_MODEL_METADATA[normalizedBase];
+    if (exact && (exact.maxOutputTokens || exact.thinking)) {
+        return exact;
+    }
+
+    const spec = getModelDefaultSpec(upstreamModel || modelName, MODEL_PROVIDER.ANTIGRAVITY);
+    if (spec && (spec.thinking || spec.maxOutputTokens)) {
+        return spec;
+    }
+
+    return null;
 }
 
 function isKnownAntigravityModel(modelName) {
@@ -318,7 +260,16 @@ function normalizeAntigravityTextParts(parts) {
 
 function getAntigravityClientModelThinkingLevel(modelName) {
     const baseModel = stripModelSuffix(modelName);
-    return ANTIGRAVITY_CLIENT_MODEL_THINKING_LEVEL[baseModel] || '';
+    if (ANTIGRAVITY_CLIENT_MODEL_THINKING_LEVEL[baseModel]) {
+        return ANTIGRAVITY_CLIENT_MODEL_THINKING_LEVEL[baseModel];
+    }
+    if (/^gemini-(3(\.\d+)?|4)-/.test(baseModel)) {
+        if (baseModel.endsWith('-xhigh')) return 'xhigh';
+        if (baseModel.endsWith('-high')) return 'high';
+        if (baseModel.endsWith('-medium')) return 'medium';
+        if (baseModel.endsWith('-low')) return 'low';
+    }
+    return '';
 }
 
 function applyAntigravityThinkingLevelConfig(thinkingConfig, level) {
@@ -439,17 +390,9 @@ function generateStableSessionID(payload) {
     return generateSessionID();
 }
 
-/**
- * 生成随机项目ID
- * @returns {string}
- */
-function generateProjectID() {
-    const adjectives = ['useful', 'bright', 'swift', 'calm', 'bold'];
-    const nouns = ['fuze', 'wave', 'spark', 'flow', 'core'];
-    const adj = adjectives[Math.floor(Math.random() * adjectives.length)];
-    const noun = nouns[Math.floor(Math.random() * nouns.length)];
-    const randomPart = uuidv4().toLowerCase().substring(0, 5);
-    return `${adj}-${noun}-${randomPart}`;
+function readAntigravityProjectId(project) {
+    const id = typeof project === 'string' ? project : project?.id;
+    return typeof id === 'string' ? id.trim() : '';
 }
 
 /**
@@ -708,42 +651,6 @@ function geminiToAntigravity(modelName, payload, projectId) {
 }
 
 /**
- * 过滤 SSE 中的 usageMetadata（仅在最终块中保留）
- * @param {string} line - SSE 行数据
- * @returns {string} 过滤后的行数据
- */
-function filterSSEUsageMetadata(line) {
-    if (!line || typeof line !== 'string') return line;
-    
-    // 检查是否是 data: 开头的 SSE 数据
-    if (!line.startsWith('data: ')) return line;
-    
-    try {
-        const jsonStr = line.slice(6); // 移除 'data: ' 前缀
-        const data = JSON.parse(jsonStr);
-        
-        // 检查是否有 finishReason，如果没有则移除 usageMetadata
-        const hasFinishReason = data?.response?.candidates?.[0]?.finishReason ||
-                               data?.candidates?.[0]?.finishReason;
-        
-        if (!hasFinishReason) {
-            // 移除 usageMetadata
-            if (data.response) {
-                delete data.response.usageMetadata;
-            }
-            if (data.usageMetadata) {
-                delete data.usageMetadata;
-            }
-            return 'data: ' + JSON.stringify(data);
-        }
-    } catch (e) {
-        // 解析失败，返回原始数据
-    }
-    
-    return line;
-}
-
-/**
  * 将流式响应转换为非流式响应
  * 用于 Claude 模型的非流式请求（实际上是流式请求然后合并）
  * @param {Buffer|string} stream - 流式响应数据
@@ -764,7 +671,6 @@ function convertStreamToNonStream(stream) {
     // 用于合并连续的 text 和 thought 部分
     let pendingKind = '';
     let pendingText = '';
-    let pendingThoughtSig = '';
     
     const flushPending = () => {
         if (!pendingKind) return;
@@ -774,19 +680,12 @@ function convertStreamToNonStream(stream) {
             if (text.trim()) {
                 parts.push({ text: text });
             }
-        } else if (pendingKind === 'thought') {
-            if (text.trim() || pendingThoughtSig) {
-                const part = { thought: true, text: text };
-                if (pendingThoughtSig) {
-                    part.thoughtSignature = pendingThoughtSig;
-                }
-                parts.push(part);
-            }
+        } else if (pendingKind === 'thought' && text.trim()) {
+            parts.push({ thought: true, text });
         }
         
         pendingKind = '';
         pendingText = '';
-        pendingThoughtSig = '';
     };
     
     const normalizePart = (part) => {
@@ -818,7 +717,7 @@ function convertStreamToNonStream(stream) {
         
         let responseNode = data.response;
         if (!responseNode) {
-            if (data.candidates) {
+            if (data.candidates || data.usageMetadata) {
                 responseNode = data;
             } else {
                 continue;
@@ -861,7 +760,8 @@ function convertStreamToNonStream(stream) {
                 const text = part.text || '';
                 const thought = part.thought || false;
                 
-                if (hasFunctionCall || hasInlineData) {
+                // A signature belongs to its original part, not to adjacent text or thoughts.
+                if (sig || hasFunctionCall || hasInlineData) {
                     flushPending();
                     parts.push(normalizePart(part));
                     continue;
@@ -874,9 +774,6 @@ function convertStreamToNonStream(stream) {
                     }
                     pendingKind = kind;
                     pendingText += text;
-                    if (kind === 'thought' && sig) {
-                        pendingThoughtSig = sig;
-                    }
                     continue;
                 }
                 
@@ -987,6 +884,8 @@ function toGeminiApiResponse(envelope) {
 
     const compliantResponse = { candidates: response.candidates };
     if (response.usageMetadata) compliantResponse.usageMetadata = response.usageMetadata;
+    if (response.modelVersion) compliantResponse.modelVersion = response.modelVersion;
+    if (response.responseId) compliantResponse.responseId = response.responseId;
     if (feedback) compliantResponse.promptFeedback = feedback;
     if (response.automaticFunctionCallingHistory) {
         compliantResponse.automaticFunctionCallingHistory = response.automaticFunctionCallingHistory;
@@ -995,18 +894,51 @@ function toGeminiApiResponse(envelope) {
 }
 
 /** Validate Antigravity's native stream before the shared layer performs protocol conversion. */
-async function* normalizeAntigravityContentStream(stream) {
+async function* normalizeAntigravityContentStream(stream, normalizeResponse = toGeminiApiResponse) {
     let sawCandidate = false;
+    let terminalResponse;
     let completed = false;
+    let usageMetadata;
     let errorContext = '';
     let contextTruncated = false;
     for await (const chunk of stream) {
-        const response = toGeminiApiResponse(chunk);
+        const response = normalizeResponse(chunk);
         if (!response) continue;
+        if (response.usageMetadata) {
+            usageMetadata = { ...usageMetadata, ...response.usageMetadata };
+        }
         if (Array.isArray(response.candidates) && response.candidates.length > 0) {
             sawCandidate = true;
-            completed ||= response.candidates.some(candidate =>
-                typeof candidate?.finishReason === 'string' && candidate.finishReason.trim().length > 0);
+            // Do not forward the default enum: downstream converters may translate it to `stop`.
+            response.candidates = response.candidates.map(candidate => {
+                if (candidate?.finishReason !== 'FINISH_REASON_UNSPECIFIED') return candidate;
+                const { finishReason, ...pending } = candidate;
+                return pending;
+            });
+            if (terminalResponse) {
+                yield terminalResponse;
+                terminalResponse = undefined;
+            }
+            if (response.candidates.some(hasAntigravityFinishReason)) {
+                completed = true;
+                // Do not stream parts from failure frames before downstream classifies the failure.
+                const hasContent = response.candidates.every(candidate =>
+                    !hasAntigravityFinishReason(candidate) || ['STOP', 'MAX_TOKENS'].includes(candidate.finishReason)) &&
+                    response.candidates.some(candidate => candidate?.content?.parts?.length);
+                if (hasContent) {
+                    terminalResponse = { ...response, candidates: response.candidates.map(candidate => {
+                        const { content, ...rest } = candidate;
+                        return content?.role ? { ...rest, content: { role: content.role } } : rest;
+                    }) };
+                    yield { ...response, candidates: response.candidates.map(candidate => {
+                        const { finishReason, finishMessage, ...rest } = candidate;
+                        return rest;
+                    }) };
+                } else {
+                    terminalResponse = response;
+                }
+                continue;
+            }
         }
         const text = getAntigravityStreamErrorText(response);
         if (text) {
@@ -1017,15 +949,26 @@ async function* normalizeAntigravityContentStream(stream) {
         yield response;
     }
     // Reached only on natural upstream EOF, not on iterator.return() / client cancellation.
+    if (terminalResponse) {
+        yield usageMetadata ? { ...terminalResponse, usageMetadata } : terminalResponse;
+        return;
+    }
     if (sawCandidate && !completed) {
         const text = errorContext.trim();
         const context = text
             ? `Upstream response (may be partial): ${contextTruncated ? '…' : ''}${text}\n`
             : 'No upstream explanation was provided. ';
-        throw createAntigravityResponseError(
+        const err = createAntigravityResponseError(
             `${context}Stream diagnostic: upstream ended without a completion reason (finishReason); the response is incomplete.`,
             'INCOMPLETE_UPSTREAM_STREAM'
         );
+        // 若流在未产出任何正文前截断（例如只有 thoughtSignature 就 EOF），允许上层按
+        // 响应失败小额重试（且不计入凭证错误）；若已输出正文，handleStreamRequest 会因
+        // anyDataSent === true 直接下发流式 error 而不会重试。
+        err.isRetryableUpstreamResponseFailure = true;
+        err.responseFailureLabel = 'incomplete upstream stream';
+        err.shouldSwitchCredential = true;
+        throw err;
     }
 }
 
@@ -1110,6 +1053,22 @@ function ensureRolesInContents(requestBody, modelName) {
                 normalizeAntigravityTextParts(content.parts);
             }
         });
+
+        // Antigravity 不接受以 model 回合结尾的请求，兼容 Continue / assistant prefill。
+        const lastTurn = requestBody.contents[requestBody.contents.length - 1];
+        if (lastTurn?.role === 'model') {
+            // 未完成的工具调用需要客户端先提交结果，不能用续写指令伪装成工具响应。
+            if (lastTurn.parts?.some(part => part?.functionCall)) {
+                const error = new Error('[Antigravity] The final model turn contains a functionCall. Submit the corresponding functionResponse before requesting more output.');
+                error.statusCode = 400;
+                error.skipErrorCount = true;
+                throw error;
+            }
+            requestBody.contents.push({
+                role: 'user',
+                parts: [{ text: 'Continue exactly where the previous message left off. Do not repeat any earlier text.' }]
+            });
+        }
     }
 
     return requestBody;
@@ -1133,12 +1092,12 @@ export class AntigravityApiService {
 
         this.availableModels = [];
         this.availableModelsSource = 'unknown';
+        this.upstreamModelIds = null;
         this.isInitialized = false;
 
         this.config = config;
         this.host = config.HOST;
-        this.oauthCredsFilePath = config.ANTIGRAVITY_OAUTH_CREDS_FILE_PATH;
-        this.userAgent = DEFAULT_USER_AGENT; // 支持通用 USER_AGENT 配置
+        this.oauthCredsFilePath = getAntigravityCredentialPath(config.ANTIGRAVITY_OAUTH_CREDS_FILE_PATH);
         this.projectId = config.PROJECT_ID;
         this.uuid = config.uuid; // 保存 uuid 用于缓存管理
 
@@ -1180,6 +1139,45 @@ export class AntigravityApiService {
         this.authClient = new OAuth2Client(oauth2Options);
     }
 
+    getCliUserAgent() {
+        // Legacy OAuth files lack auth_method; retain the documented consumer default for them.
+        return `${ANTIGRAVITY_CLI_UA_PREFIX}${this.authMethod || 'consumer'})`;
+    }
+
+    async _requestUpstream(options) {
+        assertAntigravityCredentialActive(this.oauthCredsFilePath);
+        // Resolve 403 here so the OAuth library cannot automatically refresh and replay it.
+        options.validateStatus ??= status => status === 403 || (status >= 200 && status < 300);
+        options.retry = false; // Retries are owned by the executor, not the transport.
+        const response = await this.authClient.request(options);
+        if (response.status === 403 && options.responseType !== 'stream') {
+            throw Object.assign(new Error('Antigravity upstream returned HTTP 403'), { response });
+        }
+        return response;
+    }
+
+    _applyRequestStopPolicy(error) {
+        if (error.stopCredentialRetry) return;
+        const status = error.response?.status;
+        if (status === 403 || (status === 429 && !isQuotaExhaustedError(error) && getRetryAfterMs(error) === null)) {
+            error.status = status;
+            error.stopCredentialRetry = true;
+            error.skipErrorCount = true;
+            if (status === 403 && isTosViolationError(error) && pauseAntigravityCredential(this.oauthCredsFilePath)) {
+                logger.error(`[Antigravity] Credential for node ${this.uuid || '(unpooled)'} paused after upstream TOS_VIOLATION. Review before restarting the worker.`);
+            }
+        }
+    }
+
+    _normalizeUpstreamResponse(envelope) {
+        try {
+            return toGeminiApiResponse(envelope);
+        } catch (error) {
+            this._applyRequestStopPolicy(error);
+            throw error;
+        }
+    }
+
     _applySidecar(requestOptions) {
         return configureTLSSidecar(requestOptions, this.config, this.config.MODEL_PROVIDER || MODEL_PROVIDER.ANTIGRAVITY);
     }
@@ -1203,19 +1201,14 @@ export class AntigravityApiService {
     }
 
     async initialize() {
+        assertAntigravityCredentialActive(this.oauthCredsFilePath);
         if (this.isInitialized) return;
         logger.info('[Antigravity] Initializing Antigravity API Service...');
         // 注意：V2 读写分离架构下，初始化不再执行同步认证/刷新逻辑
         // 仅执行基础的凭证加载
         await this.loadCredentials();
 
-        if (!this.projectId) {
-            this.projectId = await this.discoverProjectAndModels();
-        } else {
-            logger.info(`[Antigravity] Using provided Project ID: ${this.projectId}`);
-            // 获取可用模型
-            await this.fetchAvailableModels();
-        }
+        await this.discoverProjectAndModels();
 
         this.isInitialized = true;
         logger.info(`[Antigravity] Initialization complete. Project ID: ${this.projectId}`);
@@ -1225,11 +1218,12 @@ export class AntigravityApiService {
      * 加载凭证信息（不执行刷新）
      */
     async loadCredentials() {
-        const credPath = this.oauthCredsFilePath || path.join(os.homedir(), CREDENTIALS_DIR, CREDENTIALS_FILE);
+        const credPath = this.oauthCredsFilePath;
         try {
             const data = await fs.readFile(credPath, "utf8");
             const credentials = JSON.parse(data);
             this.authClient.setCredentials(credentials);
+            this.authMethod = readAntigravityAuthMethod(credentials);
             logger.info('[Antigravity Auth] Credentials loaded successfully from file.');
         } catch (error) {
             if (error.code === 'ENOENT') {
@@ -1241,11 +1235,13 @@ export class AntigravityApiService {
     }
 
     async initializeAuth(forceRefresh = false) {
-        const credPath = this.oauthCredsFilePath || path.join(os.homedir(), CREDENTIALS_DIR, CREDENTIALS_FILE);
+        assertAntigravityCredentialActive(this.oauthCredsFilePath);
+        const credPath = this.oauthCredsFilePath;
         
         // 首先执行基础凭证加载
         await this.loadCredentials();
 
+        assertAntigravityCredentialActive(this.oauthCredsFilePath);
         // 检查是否需要刷新 Token（在加载凭证后重新评估）
         const needsRefresh = forceRefresh || this.isTokenExpiringSoon();
 
@@ -1262,7 +1258,9 @@ export class AntigravityApiService {
                     logger.info('[Antigravity Auth] Token expiring soon or force refresh requested. Refreshing token...');
                     const { credentials: newCredentials } = await this.authClient.refreshAccessToken();
                     this.authClient.setCredentials(newCredentials);
-                    await this._saveCredentialsToFile(credPath, newCredentials);
+                    await this._saveCredentialsToFile(credPath, this.authMethod
+                        ? { ...newCredentials, auth_method: this.authMethod }
+                        : newCredentials);
                     logger.info(`[Antigravity Auth] Token refreshed and saved to ${credPath} successfully.`);
 
                     // 刷新成功，重置 PoolManager 中的刷新状态并标记为健康
@@ -1274,6 +1272,7 @@ export class AntigravityApiService {
                     logger.info(`[Antigravity Auth] No access token or refresh token. Starting new authentication flow...`);
                     const newTokens = await this.getNewToken(credPath);
                     this.authClient.setCredentials(newTokens);
+                    this.authMethod = readAntigravityAuthMethod(newTokens);
                     logger.info('[Antigravity Auth] New token obtained and loaded into memory.');
                     
                     // 认证成功，重置状态
@@ -1366,70 +1365,57 @@ export class AntigravityApiService {
     async discoverProjectAndModels() {
         if (this.projectId) {
             logger.info(`[Antigravity] Using pre-configured Project ID: ${this.projectId}`);
+            await this.fetchAvailableModels();
             return this.projectId;
         }
 
         logger.info('[Antigravity] Discovering Project ID...');
         try {
-            const initialProjectId = "";
-            // Prepare client metadata
-            const clientMetadata = {
-                ideType: "ANTIGRAVITY"
-            };
-
-            // Call loadCodeAssist to discover the actual project ID
+            // Full eligibility request from the interface manual §5.1.
             const loadRequest = {
-                metadata: clientMetadata
+                metadata: {
+                    ...ANTIGRAVITY_CLI_METADATA,
+                    plugin_version: ANTIGRAVITY_CLI_VERSION,
+                    update_channel: 'stable'
+                },
+                mode: 'FULL_ELIGIBILITY_CHECK'
             };
 
             const loadResponse = await this.callApi('loadCodeAssist', loadRequest);
             
             // 提取账号邮箱
-            if (loadResponse.manageSubscriptionUri) {
-                const uri = loadResponse.manageSubscriptionUri;
-                const emailMatch = uri.match(/Email=([^&]+)/);
-                if (emailMatch) {
-                    this.accountEmail = decodeURIComponent(emailMatch[1]);
-                    logger.info(`[Antigravity] Extracted account email: ${this.accountEmail}`);
+            assertAntigravityCredentialActive(this.oauthCredsFilePath);
+            try {
+                if (loadResponse.manageSubscriptionUri) {
+                    this.accountEmail = new URL(loadResponse.manageSubscriptionUri).searchParams.get('Email') || this.accountEmail;
+                } else if (this.authClient.credentials.access_token) {
+                    const info = await this.authClient.getTokenInfo(this.authClient.credentials.access_token);
+                    this.accountEmail = info?.email || this.accountEmail;
                 }
-            } else{
-                const res = await this.authClient.getTokenInfo(this.authClient.credentials.access_token);
-                if(res?.email){
-                    this.accountEmail = res.email;
-                    logger.info(`[Antigravity] Extracted account email from token info: ${this.accountEmail}`);
-                }
+            } catch (_) {
+                // Account display metadata is optional; don't discard a valid project because of it.
+                logger.debug('[Antigravity] Could not resolve optional account email.');
             }
 
-            // Check if we already have a project ID from the response
-            if (loadResponse.cloudaicompanionProject) {
-                logger.info(`[Antigravity] Discovered existing Project ID: ${loadResponse.cloudaicompanionProject}`);
-                this.projectId = loadResponse.cloudaicompanionProject;
-                
-                // 尝试从 allowedTiers 中获取当前 tierId，如果存在 paidTier 则优先使用 paidTier.id
-                const defaultTier = loadResponse.allowedTiers?.find(tier => tier.isDefault);
-                const baseTier = defaultTier?.id;
-                this.tierId = loadResponse.paidTier?.name
-                    ? `${loadResponse.paidTier.name}${baseTier ? `(${baseTier.replace('-tier', '')})` : ''}`
-                    : baseTier;
-                
-                // 获取可用模型
+            const defaultTier = loadResponse.allowedTiers?.find(tier => tier.isDefault)?.id;
+            const baseTier = loadResponse.currentTier?.id || defaultTier;
+            const paidTier = loadResponse.paidTier?.name;
+            this.tierId = paidTier ? `${paidTier}${baseTier ? `(${baseTier.replace('-tier', '')})` : ''}` : baseTier;
+
+            const existingProject = readAntigravityProjectId(loadResponse.cloudaicompanionProject);
+            if (existingProject) {
+                this.projectId = existingProject;
                 await this.fetchAvailableModels();
-                return loadResponse.cloudaicompanionProject;
+                return existingProject;
             }
 
-            // If no existing project, we need to onboard
-            const defaultTier = loadResponse.allowedTiers?.find(tier => tier.isDefault);
-            const baseTier = defaultTier?.id || 'free-tier';
-            const tierId = loadResponse.paidTier?.name ? `${loadResponse.paidTier.name}(${baseTier.replace('-tier', '')})` : baseTier;
-            this.tierId = tierId;
+            if (!defaultTier && !baseTier) {
+                throw createAntigravityResponseError('No project or eligible onboarding tier returned by loadCodeAssist.', 'ANTIGRAVITY_PROJECT_NOT_AVAILABLE');
+            }
 
             const onboardRequest = {
-                tier_id: baseTier,
-                metadata: {
-                    ide_type: 'ANTIGRAVITY',
-                    ide_version: this.userAgent.match(/antigravity\/([^ ]+)/)?.[1] || '',
-                    ide_name: 'antigravity'
-                },
+                tierId: defaultTier || baseTier,
+                metadata: { ...ANTIGRAVITY_CLI_METADATA },
             };
 
             let lroResponse = await this.callApi('onboardUser', onboardRequest);
@@ -1438,31 +1424,31 @@ export class AntigravityApiService {
             const MAX_RETRIES = 30; // Maximum number of retries (60 seconds total)
             let retryCount = 0;
 
-            while (!lroResponse.done && retryCount < MAX_RETRIES) {
+            while (!lroResponse?.done && !lroResponse?.error && retryCount < MAX_RETRIES) {
                 await new Promise(resolve => setTimeout(resolve, 2000));
                 lroResponse = await this.callApi('onboardUser', onboardRequest);
                 retryCount++;
             }
 
-            if (!lroResponse.done) {
-                throw new Error('Onboarding timeout: Operation did not complete within expected time.');
+            if (lroResponse?.error) {
+                toGeminiApiResponse(lroResponse);
+            }
+            if (!lroResponse?.done) {
+                throw createAntigravityResponseError('Onboarding operation timed out.', 'ANTIGRAVITY_ONBOARDING_TIMEOUT');
             }
 
-            const discoveredProjectId = lroResponse.response?.cloudaicompanionProject?.id || initialProjectId;
+            const discoveredProjectId = readAntigravityProjectId(lroResponse.response?.cloudaicompanionProject);
+            if (!discoveredProjectId) {
+                throw createAntigravityResponseError('Onboarding did not return a project ID.', 'ANTIGRAVITY_PROJECT_NOT_AVAILABLE');
+            }
             logger.info(`[Antigravity] Onboarded and discovered Project ID: ${discoveredProjectId}`);
             this.projectId = discoveredProjectId;
             // 获取可用模型
             await this.fetchAvailableModels();
             return discoveredProjectId;
         } catch (error) {
-            logger.error('[Antigravity] Failed to discover Project ID:', error.response?.data || error.message);
-            logger.info('[Antigravity] Falling back to generated Project ID as last resort...');
-            const fallbackProjectId = generateProjectID();
-            logger.info(`[Antigravity] Generated fallback Project ID: ${fallbackProjectId}`);
-            this.projectId = fallbackProjectId;
-            // 获取可用模型
-            await this.fetchAvailableModels();
-            return fallbackProjectId;
+            logger.error('[Antigravity] Failed to discover Project ID:', error.message);
+            throw error;
         }
     }
 
@@ -1477,19 +1463,25 @@ export class AntigravityApiService {
                     method: 'POST',
                     headers: {
                         'Content-Type': 'application/json',
-                        'User-Agent': getAntigravityRequestUserAgent('gemini-4-argon', this.userAgent)
+                        'User-Agent': this.getCliUserAgent()
                     },
                     responseType: 'json',
                     body: JSON.stringify(this.projectId ? { project: this.projectId } : {})
                 };
 
-                const res = await this.authClient.request(requestOptions);
-                // logger.info(`[Antigravity] Raw response from ${baseURL}:`, Object.keys(res.data.models));
-                if (res.data && res.data.models) {
+                this._applySidecar(requestOptions);
+                const res = await this._requestUpstream(requestOptions);
+                if (res.data?.models && typeof res.data.models === 'object' && !Array.isArray(res.data.models)) {
                     const models = Object.keys(res.data.models);
+                    this.upstreamModelIds = new Set(models.map(normalizeAntigravityModelId));
                     const seenModels = new Set();
                     this.availableModels = models
-                        .flatMap(modelId => expandAntigravityClientModels(modelId))
+                        .flatMap(modelId => {
+                            const aliases = expandAntigravityClientModels(modelId, { includeUnlisted: true })
+                                .filter(alias => this.getDiscoveredUpstreamModel(alias));
+                            const rawId = normalizeAntigravityModelId(modelId);
+                            return aliases.length || !/^(gemini-|claude-|gpt-)/.test(rawId) ? aliases : [rawId];
+                        })
                         .filter(modelId => {
                             if (!modelId || seenModels.has(modelId)) return false;
                             seenModels.add(modelId);
@@ -1501,10 +1493,16 @@ export class AntigravityApiService {
                     return;
                 }
             } catch (error) {
+                this._applyRequestStopPolicy(error);
+                if (error.stopCredentialRetry) throw error;
                 logger.error(`[Antigravity] Failed to fetch models from ${baseURL}:`, error.message);
             }
         }
 
+        if (this.availableModelsSource === 'upstream') {
+            logger.warn('[Antigravity] Model discovery failed; keeping the last upstream catalog.');
+            return;
+        }
         logger.warn('[Antigravity] Failed to fetch models from all endpoints. Using default models.');
         this.availableModels = ANTIGRAVITY_MODELS;
         this.availableModelsSource = 'fallback';
@@ -1522,14 +1520,15 @@ export class AntigravityApiService {
                     word.charAt(0).toUpperCase() + word.slice(1)
                 ).join(' ');
                 const metadata = getAntigravityModelMetadata(modelId);
+                const spec = getModelDefaultSpec(modelId, MODEL_PROVIDER.ANTIGRAVITY);
 
                 const modelInfo = {
                     name: `models/${modelId}`,
                     version: '1.0.0',
                     displayName: displayName,
                     description: `Antigravity model: ${modelId}`,
-                    inputTokenLimit: 1024000,
-                    outputTokenLimit: metadata?.maxOutputTokens || 65535,
+                    inputTokenLimit: spec.contextLength || 1048576,
+                    outputTokenLimit: metadata?.maxOutputTokens || spec.maxOutputTokens || 65536,
                     supportedGenerationMethods: ['generateContent', 'streamGenerateContent'],
                     object: 'model',
                     created: now,
@@ -1571,16 +1570,18 @@ export class AntigravityApiService {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
-                    'User-Agent': getAntigravityRequestUserAgent(body?.model, this.userAgent)
+                    'User-Agent': this.getCliUserAgent()
                 },
                 responseType: 'json',
                 body: JSON.stringify(body)
             };
 
             this._applySidecar(requestOptions);
-            const res = await this.authClient.request(requestOptions);
+            const res = await this._requestUpstream(requestOptions);
             return res.data;
         } catch (error) {
+            this._applyRequestStopPolicy(error);
+            if (error.stopCredentialRetry) throw error;
             const status = error.response?.status;
             const errorCode = error.code;
             const errorMessage = error.message || '';
@@ -1628,15 +1629,6 @@ export class AntigravityApiService {
                     await normalizeProviderErrorMessage(error, { status: 429, context: 'callApi' });
                     logger.warn(`[Antigravity API] Received 429 with Retry-After: ${retryAfter}ms. Throwing to upper layer.`);
                     throw error;
-                }
-                if (baseURLIndex + 1 < this.baseURLs.length) {
-                    logger.info(`[Antigravity API] Rate limited on ${baseURL}. Trying next base URL...`);
-                    return this.callApi(method, body, isRetry, retryCount, baseURLIndex + 1);
-                } else if (retryCount < maxRetries) {
-                    const delay = baseDelay * Math.pow(2, retryCount);
-                    logger.info(`[Antigravity API] Received 429 (Too Many Requests). No Retry-After found. Retrying in ${delay}ms... (attempt ${retryCount + 1}/${maxRetries})`);
-                    await new Promise(resolve => setTimeout(resolve, delay));
-                    return this.callApi(method, body, isRetry, retryCount + 1, 0);
                 }
             }
 
@@ -1686,7 +1678,7 @@ export class AntigravityApiService {
                 headers: {
                     'Content-Type': 'application/json',
                     'Accept': 'text/event-stream',
-                    'User-Agent': getAntigravityRequestUserAgent(body?.model, this.userAgent)
+                    'User-Agent': this.getCliUserAgent()
                 },
                 responseType: 'stream',
                 // 阻止 gaxios 在非 2xx 时自行消耗流并抛异常，
@@ -1717,7 +1709,7 @@ export class AntigravityApiService {
 
             let res;
             try {
-                res = await this.authClient.request(requestOptions);
+                res = await this._requestUpstream(requestOptions);
             } catch (error) {
                 if (firstByteTimedOut) {
                     const timeoutError = new Error(`[Antigravity] Stream first byte timeout after ${firstByteTimeoutMs}ms.`);
@@ -1735,11 +1727,11 @@ export class AntigravityApiService {
                     errorBody = await this.readErrorResponseBody(res.data);
                 } catch (error) {
                     // 错误响应体本身停滞时按网络超时处理，允许在尚未产出数据时切换端点/重试。
-                    if (error?.code === 'ETIMEDOUT') throw error;
+                    if (error?.code === 'ETIMEDOUT' && res.status !== 403 && res.status !== 429) throw error;
                     errorBody = `[Failed to read upstream error body: ${error.message}]`;
                 }
                 const upstreamError = new Error(`Upstream API Error (Status ${res.status}): ${errorBody}`);
-                upstreamError.response = { status: res.status, data: errorBody };
+                upstreamError.response = { status: res.status, headers: res.headers, data: errorBody };
                 throw upstreamError;
             }
 
@@ -1748,6 +1740,8 @@ export class AntigravityApiService {
                 yield chunk;
             }
         } catch (error) {
+            this._applyRequestStopPolicy(error);
+            if (error.stopCredentialRetry) throw error;
             const status = error.response?.status;
             const errorCode = error.code;
             const errorMessage = error.message || '';
@@ -1803,17 +1797,6 @@ export class AntigravityApiService {
                     await normalizeProviderErrorMessage(error, { status: 429, context: 'stream' });
                     logger.warn(`[Antigravity API] Received 429 with Retry-After: ${retryAfter}ms during stream. Throwing to upper layer.`);
                     throw error;
-                }
-                if (baseURLIndex + 1 < this.baseURLs.length) {
-                    logger.info(`[Antigravity API] Rate limited on ${baseURL}. Trying next base URL...`);
-                    yield* this.streamApi(method, body, isRetry, retryCount, baseURLIndex + 1);
-                    return;
-                } else if (retryCount < maxRetries) {
-                    const delay = baseDelay * Math.pow(2, retryCount);
-                    logger.info(`[Antigravity API] Received 429 (Too Many Requests) during stream. No Retry-After found. Retrying in ${delay}ms... (attempt ${retryCount + 1}/${maxRetries})`);
-                    await new Promise(resolve => setTimeout(resolve, delay));
-                    yield* this.streamApi(method, body, isRetry, retryCount + 1, 0);
-                    return;
                 }
             }
 
@@ -1913,6 +1896,8 @@ export class AntigravityApiService {
             ?? ANTIGRAVITY_STREAM_IDLE_TIMEOUT_MS;
         let idleTimer = null;
         let idleTimedOut = false;
+        let tailTimer;
+        let tailExpired = false;
 
         const clearIdleTimer = () => {
             if (idleTimer) {
@@ -1922,7 +1907,7 @@ export class AntigravityApiService {
         };
         const armIdleTimer = () => {
             clearIdleTimer();
-            if (!(idleTimeoutMs > 0)) return;
+            if (tailTimer || !(idleTimeoutMs > 0)) return;
             idleTimer = setTimeout(() => {
                 idleTimedOut = true;
                 logger.error(`[Antigravity Stream] No data received for ${idleTimeoutMs}ms, aborting stream.`);
@@ -1939,12 +1924,21 @@ export class AntigravityApiService {
 
         const sseFields = /^(data|event|id|retry):/i;
         let buffer = [];
+        const parseFrame = (data) => {
+            try {
+                const parsed = JSON.parse(data);
+                if (parsed && !Array.isArray(parsed) && typeof parsed === 'object') return parsed;
+            } catch (_) {
+                // Do not log raw frames: they may contain prompts, output, or opaque signatures.
+            }
+            throw createAntigravityResponseError('Invalid upstream SSE JSON frame.', 'INVALID_UPSTREAM_SSE');
+        };
         // 诊断用：统计实际读到的行，以及未能匹配任何分支而被丢弃的行。
         // 上游返回 HTTP 200 但内容不是标准 SSE（纯 JSON 错误体、HTML 错误页、空 body 等）时，
         // 原实现会静默丢弃且不产出任何 chunk，排查时完全看不到上游到底回了什么。
         let lineCount = 0;
         let yieldCount = 0;
-        const droppedLines = [];
+        let droppedLineCount = 0;
         // 上游偶尔不按 SSE 返回，而是直接吐一个 pretty-printed 的 JSON 数组
         // （`[{"response":{...}},{...}]`，逐行折行、无 `data: ` 前缀）。
         // 这里保留全量原始文本，SSE 分支一无所获时回退按 JSON 解析。
@@ -1961,31 +1955,40 @@ export class AntigravityApiService {
         };
         try {
             armIdleTimer();
-            for await (let line of rl) {
+            for await (const line of rl) {
+                if (tailExpired) break;
                 // 非 Node stream 无法监听原始 data 事件时，退回按行续期。
                 if (!canObserveRawData) armIdleTimer();
                 lineCount++;
                 const trimmedLine = line.trim();
                 // 只在尚未产出任何 chunk 时留存原始文本：正常 SSE 流不会为此占用内存
                 if (yieldCount === 0 && trimmedLine) collectRaw(trimmedLine);
-                if (trimmedLine.startsWith('data: ')) {
-                    // 过滤 usageMetadata（仅在最终块中保留）
-                    const processedLine = filterSSEUsageMetadata(trimmedLine);
-                    buffer.push(processedLine.slice(6));
+                if (trimmedLine.startsWith('data:')) {
+                    buffer.push(trimmedLine.slice(5).replace(/^ /, ''));
                 } else if (trimmedLine === '' && buffer.length > 0) {
-                    try {
-                        yield JSON.parse(buffer.join('\n'));
-                        yieldCount++;
-                    } catch (e) {
-                        logger.error('[Antigravity Stream] Failed to parse JSON chunk:', buffer.join('\n'), 'Error:', e.message);
-                    }
+                    const data = buffer.join('\n').trim();
                     buffer = [];
+                    if (data === '[DONE]') return;
+                    if (data) {
+                        const frame = parseFrame(data);
+                        const candidates = (frame.response || frame).candidates;
+                        if (!tailTimer && Array.isArray(candidates) && candidates.some(hasAntigravityFinishReason)) {
+                            // Tail metadata may arrive late, but heartbeats must not extend this deadline.
+                            clearIdleTimer();
+                            tailTimer = setTimeout(() => {
+                                tailExpired = true;
+                                rl.close();
+                                stream.destroy?.();
+                            }, ANTIGRAVITY_STREAM_TAIL_GRACE_MS);
+                        }
+                        yield frame;
+                        yieldCount++;
+                    }
                 } else if (trimmedLine && !trimmedLine.startsWith(':') && !sseFields.test(trimmedLine) && buffer.length > 0) {
                     // 处理不带 SSE 字段前缀且不是注释的后续行（可能是由于换行符导致的分割）
                     buffer.push(trimmedLine);
                 } else if (trimmedLine) {
-                    // 非空但无法归类的行：记录下来用于诊断（限长避免日志爆炸）
-                    if (droppedLines.length < 20) droppedLines.push(trimmedLine.slice(0, 500));
+                    droppedLineCount++;
                 }
             }
         } catch (error) {
@@ -1999,11 +2002,13 @@ export class AntigravityApiService {
             throw error;
         } finally {
             clearIdleTimer();
+            clearTimeout(tailTimer);
             if (canObserveRawData) {
                 if (typeof stream.off === 'function') stream.off('data', onStreamData);
                 else if (typeof stream.removeListener === 'function') stream.removeListener('data', onStreamData);
             }
             rl.close();
+            if (!stream.readableEnded) stream.destroy?.();
         }
 
         // 流已正常结束但看门狗已触发（极少数竞态）：同样按超时处理，不把截断的流当成正常结束
@@ -2013,13 +2018,12 @@ export class AntigravityApiService {
             throw idleError;
         }
 
-        if (buffer.length > 0) {
-            try {
-                yield JSON.parse(buffer.join('\n'));
-                yieldCount++;
-            } catch (e) {
-                logger.error('[Antigravity Stream] Failed to parse final JSON chunk:', buffer.join('\n'), 'Error:', e.message);
-            }
+        if (tailExpired) return;
+        const tail = buffer.join('\n').trim();
+        if (tail === '[DONE]') return;
+        if (tail) {
+            yield parseFrame(tail);
+            yieldCount++;
         }
 
         // 一个 chunk 都没产出：上游可能压根没走 SSE，而是直接返回了一个 JSON 数组/对象。
@@ -2050,9 +2054,8 @@ export class AntigravityApiService {
 
         if (yieldCount === 0) {
             logger.error(
-                `[Antigravity Stream] Upstream produced no usable chunk (HTTP 200). lines=${lineCount}, unrecognized=${droppedLines.length}.`
+                `[Antigravity Stream] Upstream produced no usable chunk (HTTP 200). lines=${lineCount}, unrecognized=${droppedLineCount}.`
                 + (rawTooLarge ? ' Raw body too large to buffer.' : '')
-                + (droppedLines.length ? ` Raw: ${JSON.stringify(droppedLines)}` : ' Body was empty.')
             );
         }
     }
@@ -2078,6 +2081,14 @@ export class AntigravityApiService {
         }
     }
 
+    getDiscoveredUpstreamModel(modelName) {
+        const baseModel = stripModelSuffix(modelName);
+        const mapped = resolveAntigravityUpstreamModel(baseModel);
+        if (!this.upstreamModelIds) return mapped;
+        if (this.upstreamModelIds.has(mapped)) return mapped;
+        return this.upstreamModelIds.has(baseModel) ? baseModel : '';
+    }
+
     buildAntigravityPayload(model, requestBody) {
         let selectedModel = normalizeAntigravityModelId(model);
         if (isAntigravityModelRetired(selectedModel, Date.now(), this.tierId)) {
@@ -2087,16 +2098,22 @@ export class AntigravityApiService {
             error.skipErrorCount = true;
             throw error;
         }
-        if (!this.availableModels.includes(selectedModel) && !isKnownAntigravityModel(selectedModel)) {
-            if (this.config.MODEL_FALLBACK_ENABLED === false) {
-                throw new Error(`[Antigravity] 模型不存在: ${model}`);
+        const isAvailable = id => this.upstreamModelIds
+            ? Boolean(this.getDiscoveredUpstreamModel(id))
+            : this.availableModels.includes(id) || isKnownAntigravityModel(id);
+        if (!isAvailable(selectedModel)) {
+            const fallback = this.upstreamModelIds && this.config.MODEL_FALLBACK_ENABLED !== false
+                ? ['gemini-3-flash', ...this.availableModels].find(id =>
+                    isAntigravityModelListed(id, this.tierId) && !isAntigravityModelRetired(id, Date.now(), this.tierId) && isAvailable(id))
+                : undefined;
+            if (!fallback) {
+                throw createAntigravityResponseError(`Model '${model}' is not available for this account.`, 'MODEL_NOT_AVAILABLE', 404);
             }
-            logger.warn(`[Antigravity] Model '${model}' not found. Using default model: 'gemini-3-flash'`);
-            selectedModel = 'gemini-3-flash';
-            requestBody.model = selectedModel;
+            logger.warn(`[Antigravity] Model '${model}' not found. Using discovered model '${fallback}'.`);
+            selectedModel = fallback;
         }
 
-        const actualModelName = resolveAntigravityUpstreamModel(selectedModel);
+        const actualModelName = this.getDiscoveredUpstreamModel(selectedModel);
         logger.info(`[Antigravity] Selected model: ${selectedModel} -> upstream: ${actualModelName}`);
 
         applyAntigravityClientModelThinkingLevelToRequest(requestBody, selectedModel);
@@ -2124,7 +2141,7 @@ export class AntigravityApiService {
         }
 
         const response = await this.callApi('generateContent', payload);
-        return toGeminiApiResponse(response);
+        return this._normalizeUpstreamResponse(response);
     }
 
     /**
@@ -2137,7 +2154,8 @@ export class AntigravityApiService {
         const chunks = [];
         
         try {
-            const stream = normalizeAntigravityContentStream(this.streamApi('streamGenerateContent', payload));
+            const stream = normalizeAntigravityContentStream(this.streamApi('streamGenerateContent', payload),
+                chunk => this._normalizeUpstreamResponse(chunk));
             for await (const chunk of stream) {
                 chunks.push(JSON.stringify(chunk));
             }
@@ -2159,7 +2177,8 @@ export class AntigravityApiService {
         this.prepareRequestMetadata(requestBody);
         const { payload } = this.buildAntigravityPayload(model, requestBody);
 
-        yield* normalizeAntigravityContentStream(this.streamApi('streamGenerateContent', payload));
+        yield* normalizeAntigravityContentStream(this.streamApi('streamGenerateContent', payload),
+            chunk => this._normalizeUpstreamResponse(chunk));
     }
 
     isExpiryDateNear() {
@@ -2174,100 +2193,73 @@ export class AntigravityApiService {
         }
     }
 
-    async _requestQuotaEndpoint(endpoint) {
-        if (!this.isInitialized) await this.initialize();
-
-        for (const baseURL of this.baseURLs) {
-            try {
-                const requestOptions = {
-                    url: `${baseURL}/${ANTIGRAVITY_API_VERSION}:${endpoint}`,
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                        'User-Agent': this.userAgent
-                    },
-                    responseType: 'json',
-                    body: JSON.stringify({ project: this.projectId })
-                };
-
-                this._applySidecar(requestOptions);
-                const response = await this.authClient.request(requestOptions);
-                if (response.data) return response.data;
-            } catch (error) {
-                logger.warn(`[Antigravity] Failed to fetch ${endpoint} from ${baseURL}:`, error.message);
-            }
-        }
-
-        throw new Error(`Failed to fetch ${endpoint} from all endpoints`);
-    }
-
-    async getQuotaSummary() {
-        if (!this.isInitialized) await this.initialize();
-
-        const hasRemainingFraction = quota => {
-            const remaining = quota?.remaining || {};
-            const fraction = quota?.remainingFraction ?? quota?.remaining_fraction ??
-                remaining.remainingFraction ?? remaining.remaining_fraction;
-            return fraction !== null && fraction !== undefined && fraction !== '' &&
-                typeof fraction !== 'boolean' && Number.isFinite(Number(fraction));
-        };
-
-        try {
-            const summary = await this._requestQuotaEndpoint('retrieveUserQuotaSummary');
-            if ((summary.groups || []).some(group => group?.buckets?.some(hasRemainingFraction))) {
-                return { source: 'summary', groups: summary.groups };
-            }
-        } catch (error) {
-            logger.info(`[Antigravity] Quota summary unavailable, trying fallback: ${error.message}`);
-        }
-
-        try {
-            const quota = await this._requestQuotaEndpoint('retrieveUserQuota');
-            if ((quota.buckets || []).some(hasRemainingFraction)) {
-                return { source: 'quota', buckets: quota.buckets };
-            }
-        } catch (error) {
-            logger.info(`[Antigravity] Per-model quota unavailable, trying catalog fallback: ${error.message}`);
-        }
-
-        const catalog = await this.getUsageLimits();
-        return { source: 'models', models: catalog?.models || {} };
-    }
-
-    /**
-     * 获取模型配额信息 (返回原始 API 数据)
-     * @returns {Promise<Object>} 原始配额信息
-     */
     async getUsageLimits() {
+        assertAntigravityCredentialActive(this.oauthCredsFilePath);
         if (!this.isInitialized) await this.initialize();
-        
-        for (const baseURL of this.baseURLs) {
-            try {
-                const modelsURL = `${baseURL}/${ANTIGRAVITY_API_VERSION}:fetchAvailableModels`;
-                const requestOptions = {
-                    url: modelsURL,
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                        'User-Agent': this.userAgent
-                    },
-                    responseType: 'json',
-                    body: JSON.stringify({ project: this.projectId })
-                };
 
-                this._applySidecar(requestOptions);
-                const res = await this.authClient.request(requestOptions);
-                if (res.data) {
-                    return {
-                        ...res.data,
-                        tierId: this.tierId,
-                        account: this.accountEmail
+        const project = this.projectId;
+        const credentials = this.authClient?.credentials;
+        const identity = credentials?.refresh_token || credentials?.access_token;
+        const current = this._usageQuotaCache;
+        if (current && current.project === project && current.identity === identity && current.account === this.accountEmail &&
+            (current.expiresAt === null || current.expiresAt > Date.now())) {
+            return current.promise;
+        }
+
+        const entry = { project, identity, account: this.accountEmail, expiresAt: null };
+        this._usageQuotaCache = entry;
+        entry.promise = this._fetchUsageLimits(project).then(data => {
+            entry.expiresAt = Date.now() + ANTIGRAVITY_QUOTA_TTL_MS;
+            return data;
+        }, error => {
+            if (this._usageQuotaCache === entry) this._usageQuotaCache = null;
+            throw error;
+        });
+        return entry.promise;
+    }
+
+    /** 优先读取分组窗口，模型配额可用于补充缺失窗口。 */
+    async _fetchUsageLimits(project) {
+        if (typeof project !== 'string' || !project.trim()) throw new Error('Antigravity quota lookup requires a project ID');
+        let groupedData;
+        const withAccount = data => ({ ...data, tierId: this.tierId, account: this.accountEmail });
+        for (const method of ['retrieveUserQuotaSummary', 'fetchAvailableModels']) {
+            const grouped = method === 'retrieveUserQuotaSummary';
+            for (const baseURL of this.baseURLs) {
+                try {
+                    const requestOptions = {
+                        url: `${baseURL}/${ANTIGRAVITY_API_VERSION}:${method}`,
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/json',
+                            'User-Agent': this.getCliUserAgent()
+                        },
+                        responseType: 'json',
+                        ...(grouped ? { timeout: 5000 } : {}),
+                        body: JSON.stringify({ project })
                     };
+
+                    this._applySidecar(requestOptions);
+                    const { data } = await this._requestUpstream(requestOptions);
+                    if (grouped) {
+                        const windows = parseAntigravityQuotaWindows(data);
+                        if (windows.length === 0) continue;
+                        if (hasSharedGeminiQuota(windows)) return withAccount(data);
+                        // Keep the preferred host's balances; a partial summary may omit Gemini entirely.
+                        groupedData = data;
+                        break;
+                    }
+                    if (data?.models && typeof data.models === 'object' && !Array.isArray(data.models)) {
+                        return withAccount(groupedData ? { ...groupedData, models: data.models } : data);
+                    }
+                } catch (error) {
+                    this._applyRequestStopPolicy(error);
+                    if (error.stopCredentialRetry) throw error;
+                    logger[grouped ? 'debug' : 'error'](`[Antigravity] ${method} failed at ${baseURL}:`, error.message);
                 }
-            } catch (error) {
-                logger.error(`[Antigravity] Failed to fetch usage limits from ${baseURL}:`, error.message);
             }
         }
+        if (groupedData) return withAccount(groupedData);
         throw new Error('Failed to fetch usage limits from all endpoints');
     }
 

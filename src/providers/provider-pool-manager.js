@@ -16,6 +16,7 @@ import {
 import { broadcastEvent } from '../ui-modules/event-broadcast.js';
 import { ENDPOINT_TYPE } from '../utils/common.js';
 import { quotaFamilyForModel } from './gemini/antigravity-quota-family.js';
+import { isAntigravityCredentialPaused } from './gemini/antigravity-credential-guard.js';
 
 function getCustomModelAliasesForProvider(config, providerType) {
     const customModels = Array.isArray(config?.customModels) ? config.customModels : [];
@@ -55,18 +56,18 @@ export class ProviderPoolManager {
         'gemini-antigravity': 'gemini-3-flash',
         'claude-custom': 'claude-sonnet-4-5',
         'claude-kiro-oauth': 'claude-sonnet-4-5',
-        'openai-custom': 'gpt-5.5',
-        'atlascloud': 'gpt-5.5',
-        'qiniu': 'gpt-5.5',
+        'openai-custom': 'gpt-5.6-luna',
+        'atlascloud': 'gpt-5.6-luna',
+        'qiniu': 'gpt-5.6-luna',
         'apimart': 'gpt-5',
-        'fenno': 'gpt-5.5',
+        'fenno': 'gpt-5.6-luna',
         'openai-qwen-oauth': 'qwen3-coder-plus',
         'openai-iflow': 'qwen3-max',
         'openai-codex-oauth': 'gpt-5',
-        'openaiResponses-custom': 'gpt-5.5',
+        'openaiResponses-custom': 'gpt-5.6-luna',
         'grok-web': 'grok-4.3',
         'grok-cli-oauth': 'grok-4.3',
-        'forward-api': 'gpt-5.5',
+        'forward-api': 'gpt-5.6-luna',
         'github-copilot': 'gpt-4.1'
     };
 
@@ -219,7 +220,8 @@ export class ProviderPoolManager {
             
             // 挑选当前提供商下需要预热的节点
             const candidates = pool
-                .filter(p => p.config.isHealthy && !p.config.isDisabled && !this.refreshingUuids.has(p.uuid))
+                .filter(p => p.config.isHealthy && !p.config.isDisabled && !this.refreshingUuids.has(p.uuid) &&
+                    !this._isProviderCredentialPaused(providerType, p.config))
                 .sort((a, b) => {
                     // 优先级 A: 明确标记需要刷新的
                     if (a.config.needsRefresh && !b.config.needsRefresh) return -1;
@@ -471,6 +473,7 @@ export class ProviderPoolManager {
      */
     async _refreshNodeToken(providerType, providerStatus, force = false) {
         const config = providerStatus.config;
+        if (this._isProviderCredentialPaused(providerType, config)) return;
         
         // 检查刷新次数是否已达上限（最大5次）
         const currentRefreshCount = config.refreshCount || 0;
@@ -537,6 +540,7 @@ export class ProviderPoolManager {
             }
 
         } catch (error) {
+            if (error.stopCredentialRetry) return;
             this._log('error', `Token refresh failed for node ${this._getDisplayName(config)}: ${error.message}`);
             
             // 记录错误信息
@@ -653,7 +657,15 @@ export class ProviderPoolManager {
      * 获取指定类型的健康节点数量
      */
     getHealthyCount(providerType) {
-        return (this.providerStatus[providerType] || []).filter(p => p.config.isHealthy && !p.config.isDisabled).length;
+        return this.getProviderStats(providerType).healthy;
+    }
+
+    _isProviderCredentialPaused(providerType, config) {
+        if (providerType !== MODEL_PROVIDER.ANTIGRAVITY && !providerType?.startsWith(`${MODEL_PROVIDER.ANTIGRAVITY}-`)) return false;
+        const path = Object.hasOwn(config, 'ANTIGRAVITY_OAUTH_CREDS_FILE_PATH')
+            ? config.ANTIGRAVITY_OAUTH_CREDS_FILE_PATH
+            : this.globalConfig.ANTIGRAVITY_OAUTH_CREDS_FILE_PATH;
+        return isAntigravityCredentialPaused(path);
     }
 
     /**
@@ -1050,7 +1062,8 @@ export class ProviderPoolManager {
 
         const excludedUuids = new Set(Array.isArray(options.excludeUuids) ? options.excludeUuids : []);
         let availableAndHealthyProviders = availableProviders.filter(p =>
-            p.config.isHealthy && !p.config.isDisabled && !p.config.needsRefresh && !excludedUuids.has(p.config.uuid)
+            p.config.isHealthy && !p.config.isDisabled && !p.config.needsRefresh && !excludedUuids.has(p.config.uuid) &&
+            !this._isProviderCredentialPaused(providerType, p.config)
         );
 
         // Antigravity has independent quota books for Gemini and third-party (Claude/GPT)
@@ -1112,6 +1125,8 @@ export class ProviderPoolManager {
             this._log('debug', `Filtered ${modelFilteredProviders.length} providers supporting model: ${requestedModel}`);
         }
 
+        // Tier discovery above can quarantine a credential while selection is in progress.
+        availableAndHealthyProviders = availableAndHealthyProviders.filter(p => !this._isProviderCredentialPaused(providerType, p.config));
         if (availableAndHealthyProviders.length === 0) {
             this._log('warn', `No available and healthy providers for type: ${providerType}`);
             return null;
@@ -1447,7 +1462,7 @@ export class ProviderPoolManager {
         if (providers.length === 0) {
             return true;
         }
-        return providers.every(p => !p.config.isHealthy || p.config.isDisabled);
+        return providers.every(p => !p.config.isHealthy || p.config.isDisabled || this._isProviderCredentialPaused(providerType, p.config));
     }
 
     /**
@@ -1467,7 +1482,7 @@ export class ProviderPoolManager {
         for (const p of providers) {
             if (p.config.isDisabled) {
                 stats.disabled++;
-            } else if (p.config.isHealthy) {
+            } else if (p.config.isHealthy && !this._isProviderCredentialPaused(providerType, p.config)) {
                 stats.healthy++;
             } else {
                 stats.unhealthy++;
@@ -1516,6 +1531,7 @@ export class ProviderPoolManager {
                     if (includeUnavailable || models.some(model => !isAntigravityModelListed(model, 'free-tier'))) {
                         const accountAvailability = [];
                         for (const providerStatus of this.providerStatus[providerType]) {
+                            if (this._isProviderCredentialPaused(providerType, providerStatus.config)) continue;
                             let tierId;
                             let accountModelIds = null;
                             let discoverySource = 'unknown';
@@ -1544,6 +1560,7 @@ export class ProviderPoolManager {
                             } catch (err) {
                                 this._log('debug', `Failed to inspect Antigravity account tier for ${providerStatus.uuid}: ${err.message}`);
                             }
+                            if (this._isProviderCredentialPaused(providerType, providerStatus.config)) continue;
                             accountAvailability.push({
                                 tierId,
                                 modelIds: accountModelIds,
@@ -1552,6 +1569,17 @@ export class ProviderPoolManager {
                                     : null,
                                 discoverySource
                             });
+                        }
+
+                        // 若未显式限制 supportedModels，将上游实际发现的模型也并入目录，避免本地列表滞后
+                        if (configuredSupportedModels.length === 0) {
+                            const discoveredUpstreamModels = accountAvailability
+                                .filter(account => account.discoverySource === 'upstream' && account.modelIds)
+                                .flatMap(account => [...account.modelIds])
+                                .filter(model => !customAliases.has(model));
+                            if (discoveredUpstreamModels.length > 0) {
+                                models = normalizeModelIds([...models, ...discoveredUpstreamModels]);
+                            }
                         }
 
                         if (includeUnavailable) {
@@ -2258,6 +2286,7 @@ export class ProviderPoolManager {
             
             for (const providerStatus of this.providerStatus[providerType]) {
                 const providerConfig = providerStatus.config;
+                if (this._isProviderCredentialPaused(providerType, providerConfig)) continue;
 
                 // 如果提供商有 scheduledRecoveryTime 且未到恢复时间，跳过健康检查
                 if (providerConfig.scheduledRecoveryTime && !providerConfig.isHealthy) {
@@ -2310,6 +2339,7 @@ export class ProviderPoolManager {
                     }
 
                 } catch (error) {
+                    if (error.stopCredentialRetry) continue;
                     this._log('error', `Health check for ${this._getDisplayName(providerConfig)} (${providerType}) failed: ${error.message}`);
                     // If a health check fails, mark it unhealthy, which will update error count and lastErrorTime
                     this.markProviderUnhealthy(providerType, providerConfig, error.message);
@@ -2360,6 +2390,7 @@ export class ProviderPoolManager {
                     continue;
                 }
                 
+                if (this._isProviderCredentialPaused(providerType, provider.config)) continue;
                 totalProviders++;
                 providersToCheck.push({ providerType, provider, uuid: provider.config.uuid, customName: provider.config.customName });
             }
@@ -2371,6 +2402,7 @@ export class ProviderPoolManager {
         let failCount = 0;
         
         for (const { providerType, provider, uuid, customName } of providersToCheck) {
+            if (this._isProviderCredentialPaused(providerType, provider.config)) continue;
             const providerCheckStart = Date.now();
             const baseProviderType = this._getBaseProviderType(providerType);
             const checkModelName = provider.config.checkModelName || 
@@ -2396,6 +2428,7 @@ export class ProviderPoolManager {
                     this.markProviderHealthy(providerType, provider.config, false, result.modelName);
                 }
             } catch (error) {
+                if (error.stopCredentialRetry) continue;
                 const checkDuration = Date.now() - providerCheckStart;
                 failCount++;
                 this._log('error', `[ScheduledHealthCheck] ${displayName} (${providerType}) EXCEPTION: ${error.message} (${checkDuration}ms)`);
@@ -2556,6 +2589,7 @@ export class ProviderPoolManager {
                 return { success: true, modelName, errorMessage: null };
             } catch (error) {
                 clearTimeout(timeoutId);
+                if (error.stopCredentialRetry) throw error;
                 lastError = error;
             }
         }

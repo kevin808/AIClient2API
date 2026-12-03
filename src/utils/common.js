@@ -6,8 +6,10 @@ import * as crypto from 'crypto'; // Import crypto for MD5 hashing
 import logger from './logger.js';
 import { convertData, getOpenAIStreamChunkStop, releaseStreamState } from '../convert/convert.js';
 import { ProviderStrategyFactory } from './provider-strategies.js';
+import { clearRequestSystemPrompts, replaceRequestSystemPrompts } from './system-prompt-replacements.js';
 import { getPluginManager } from '../core/plugin-manager.js';
 import { MODEL_PROTOCOL_PREFIX, MODEL_PROVIDER } from './constants.js';
+import { getModelDefaultSpec } from '../providers/model-specs.js';
 
 // ==================== 时间与时区 ====================
 
@@ -336,6 +338,7 @@ async function hasAlternateAfterQuotaExhaustion(providerPoolManager, config, mod
 }
 
 function applyCredentialCooldown(error, config, providerPoolManager, providerType, pooluuid, logPrefix, model = null) {
+    if (error?.stopCredentialRetry) return { recoveryTime: null, credentialMarkedUnhealthy: false, quotaExhausted: false };
     const quotaExhausted = error?.quotaExhausted === true;
     const quotaRecoveryTime = error?.quotaRecoveryTime instanceof Date && !Number.isNaN(error.quotaRecoveryTime.getTime())
         ? error.quotaRecoveryTime
@@ -496,17 +499,17 @@ function appendCustomModelsToModelList(clientModelList, customEntries, providerT
                 return;
             }
 
+            const modelSpec = getModelDefaultSpec(entry.modelId || entry.id, entry.provider || providerType);
             const modelResponse = {
                 name: `models/${entry.id}`,
                 baseModelId: entry.id,
                 version: 'v1',
                 displayName: entry.config.name || entry.id,
                 description: entry.config.description || `Model ${entry.modelId} provided by ${entry.provider || providerType}`,
+                inputTokenLimit: hasMetadataValue(entry.config.contextLength) ? entry.config.contextLength : modelSpec.contextLength,
+                outputTokenLimit: hasMetadataValue(entry.config.maxTokens) ? entry.config.maxTokens : modelSpec.maxOutputTokens,
                 supportedGenerationMethods: ['generateContent', 'countTokens']
             };
-
-            if (hasMetadataValue(entry.config.contextLength)) modelResponse.inputTokenLimit = entry.config.contextLength;
-            if (hasMetadataValue(entry.config.maxTokens)) modelResponse.outputTokenLimit = entry.config.maxTokens;
 
             models.push(modelResponse);
         });
@@ -732,7 +735,7 @@ export function getClientIp(req, config = {}) {
  */
 export function getRequestBody(req, options = {}) {
     return new Promise((resolve, reject) => {
-        let body = '';
+        const chunks = [];
         let receivedBytes = 0;
         let settled = false;
         const maxBytes = Number(options.maxBytes) > 0 ? Number(options.maxBytes) : DEFAULT_REQUEST_BODY_MAX_BYTES;
@@ -776,11 +779,13 @@ export function getRequestBody(req, options = {}) {
                 rejectTooLarge(error);
                 return;
             }
-            body += chunk.toString();
+            chunks.push(chunk);
         });
         req.on('end', () => {
             if (settled) return;
             settled = true;
+            // UTF-8 字符可能跨 chunk，必须收齐原始字节后再解码。
+            const body = Buffer.concat(chunks).toString('utf8');
             if (!body) {
                 return resolve({});
             }
@@ -942,7 +947,7 @@ function throwIfUpstreamResponseFailed(response, provider, providerLabel = provi
  * @param {string} [failureLabel='upstream response failure'] - 归一化失败类型
  * @returns {Promise<{retry: boolean, result?: object, responseFailureRetry?: number}>}
  */
-async function resolveRetryableUpstreamResponse(CONFIG, model, attemptsMade, logPrefix, providerLabel = 'Upstream', failureLabel = 'upstream response failure') {
+async function resolveRetryableUpstreamResponse(CONFIG, model, attemptsMade, logPrefix, providerLabel = 'Upstream', failureLabel = 'upstream response failure', excludeUuids = []) {
     const retryMax = CONFIG?.EMPTY_RESPONSE_MAX_RETRIES ?? 2;
     const retryDelayMs = CONFIG?.EMPTY_RESPONSE_RETRY_DELAY_MS ?? 500;
 
@@ -959,7 +964,21 @@ async function resolveRetryableUpstreamResponse(CONFIG, model, attemptsMade, log
     try {
         // 动态导入以避免循环依赖
         const { getApiServiceWithFallback } = await import('../services/service-manager.js');
-        const result = await getApiServiceWithFallback(CONFIG, model, { acquireSlot: true });
+        const filteredExcludes = Array.isArray(excludeUuids) ? excludeUuids.filter(Boolean) : [];
+        let result = null;
+        if (filteredExcludes.length > 0) {
+            try {
+                result = await getApiServiceWithFallback(CONFIG, model, {
+                    acquireSlot: true,
+                    excludeUuids: filteredExcludes
+                });
+            } catch (excludeErr) {
+                logger.info(`${logPrefix} No alternate credential available outside failed list for ${failureLabel}; falling back to full pool.`);
+            }
+        }
+        if (!result || !result.service) {
+            result = await getApiServiceWithFallback(CONFIG, model, { acquireSlot: true });
+        }
 
         if (result && result.service) {
             logger.info(`${logPrefix} Retrying ${failureLabel} from ${providerLabel} with credential: ${result.uuid} (provider: ${result.actualProviderType})`);
@@ -980,6 +999,32 @@ export async function handleStreamRequest(res, service, model, requestBody, from
     let fullOldResponseJson = '';
     let responseClosed = false;
     let anyDataSent = retryContext?.anyDataSent || false; // 跟踪是否已向客户端发送过任何数据
+    const streamHeadersSent = retryContext?.streamHeadersSent || { value: Boolean(res?.headersSent) };
+    const ensureStreamHeaders = async () => {
+        if (streamHeadersSent.value || res.headersSent) {
+            streamHeadersSent.value = true;
+            return;
+        }
+        streamHeadersSent.value = true;
+        await handleUnifiedResponse(res, '', true);
+    };
+    const writeStreamTerminalError = async (err, fallbackStatus = 500) => {
+        if (clientDisconnected.value || res.writableEnded) return;
+        try {
+            if (!streamHeadersSent.value && !res.headersSent) {
+                const rawStatusCode = err?.status || err?.statusCode || err?.response?.status || err?.code || fallbackStatus;
+                const statusCode = ensureValidStatusCode(rawStatusCode);
+                const errorResponse = createErrorResponse(err, fromProvider);
+                await handleUnifiedResponse(res, JSON.stringify(errorResponse), false, statusCode);
+                return;
+            }
+            const errorPayload = createStreamErrorResponse(err, fromProvider, nextResponseSequenceNumberRef.value);
+            res.write(errorPayload);
+            res.end();
+        } catch (writeErr) {
+            logger.error('[Stream] Failed to write error response:', writeErr.message);
+        }
+    };
     
     // 重试上下文：包含 CONFIG 和重试计数
     // maxRetries: 凭证切换最大次数（跨凭证），默认 5 次
@@ -1017,14 +1062,9 @@ export async function handleStreamRequest(res, service, model, requestBody, from
         res.on('error', onClientError);
     }
 
-    // 只在首次请求时发送响应头，重试时跳过（响应头已发送）
-    if (!isRetry) {
-        await handleUnifiedResponse(res, '', true);
-    }
-
     let hasToolCall = false;
     let hasMessageStop = false; // 跟踪是否已经发送过结束标志（message_stop / done）
-    let nextResponseSequenceNumber = 0;
+    const nextResponseSequenceNumberRef = retryContext?.nextResponseSequenceNumberRef || { value: 0 };
     // finally 必须能访问这两个值：客户端 close、上游 throw 和无终止块 EOF 都要释放状态。
     // generateContentStream 初始化失败前 streamRequestId 仍为空，安全跳过清理。
     let needsConversion = false;
@@ -1364,6 +1404,7 @@ export async function handleStreamRequest(res, service, model, requestBody, from
                     // fullResponseJson += chunk.type+"\n";
                     if (!clientDisconnected.value && !res.writableEnded) {
                         try {
+                            await ensureStreamHeaders();
                             res.write(`event: ${chunk.type}\n`);
                             anyDataSent = true;
                         } catch (writeErr) {
@@ -1379,13 +1420,14 @@ export async function handleStreamRequest(res, service, model, requestBody, from
                 // fullResponseJson += JSON.stringify(chunk)+"\n\n";
                 if (!clientDisconnected.value && !res.writableEnded) {
                     try {
+                        await ensureStreamHeaders();
                         res.write(`data: ${JSON.stringify(chunk)}\n\n`);
                         anyDataSent = true;
                         if (clientProtocol === MODEL_PROTOCOL_PREFIX.OPENAI_RESPONSES) {
                             const sequence = chunk?.sequence_number;
-                            nextResponseSequenceNumber = Number.isInteger(sequence) && sequence >= 0
-                                ? Math.max(nextResponseSequenceNumber, sequence + 1)
-                                : nextResponseSequenceNumber + 1;
+                            nextResponseSequenceNumberRef.value = Number.isInteger(sequence) && sequence >= 0
+                                ? Math.max(nextResponseSequenceNumberRef.value, sequence + 1)
+                                : nextResponseSequenceNumberRef.value + 1;
                         }
                     } catch (writeErr) {
                         logger.error('[Stream] Failed to write data:', writeErr.message);
@@ -1428,15 +1470,7 @@ export async function handleStreamRequest(res, service, model, requestBody, from
         if (anyDataSent) {
             logger.info(`[Stream Retry] Cannot retry: data already sent to client`);
             // 直接发送错误并结束
-            const errorPayload = createStreamErrorResponse(error, fromProvider, nextResponseSequenceNumber);
-            if (!res.writableEnded) {
-                try {
-                    res.write(errorPayload);
-                    res.end();
-                } catch (writeErr) {
-                    logger.error('[Stream] Failed to write error response:', writeErr.message);
-                }
-            }
+            await writeStreamTerminalError(error, 502);
             responseClosed = true;
             return;
         }
@@ -1446,7 +1480,16 @@ export async function handleStreamRequest(res, service, model, requestBody, from
         if (error.isRetryableUpstreamResponseFailure || error.isEmptyUpstreamResponse) {
             const attemptsMade = retryContext?.responseFailureRetry ?? retryContext?.emptyResponseRetry ?? 0;
             const failureLabel = error.responseFailureLabel || 'upstream response failure';
-            const outcome = await resolveRetryableUpstreamResponse(CONFIG, model, attemptsMade, '[Stream Retry]', toProvider, failureLabel);
+            const failedResponseUuids = [...new Set([...(retryContext?.failedResponseUuids || []), pooluuid].filter(Boolean))];
+            const outcome = await resolveRetryableUpstreamResponse(
+                CONFIG,
+                model,
+                attemptsMade,
+                '[Stream Retry]',
+                toProvider,
+                failureLabel,
+                failedResponseUuids
+            );
 
             if (outcome.retry) {
                 const { result, responseFailureRetry } = outcome;
@@ -1456,8 +1499,11 @@ export async function handleStreamRequest(res, service, model, requestBody, from
                     currentRetry,
                     maxRetries,
                     responseFailureRetry,
+                    failedResponseUuids,
                     clientDisconnected,
                     anyDataSent,
+                    streamHeadersSent,
+                    nextResponseSequenceNumberRef,
                     claudeStreamState
                 };
 
@@ -1479,15 +1525,8 @@ export async function handleStreamRequest(res, service, model, requestBody, from
 
             const giveUpError = new Error(`${toProvider} upstream response failed with ${failureLabel} after ${attemptsMade} retr${attemptsMade === 1 ? 'y' : 'ies'} using the same request. Please try again, or /clear your session if this keeps happening.`);
             giveUpError.status = 502;
-            const errorPayload = createStreamErrorResponse(giveUpError, fromProvider, nextResponseSequenceNumber);
-            if (!clientDisconnected.value && !res.writableEnded) {
-                try {
-                    res.write(errorPayload);
-                    res.end();
-                } catch (writeErr) {
-                    logger.error('[Stream] Failed to write error response:', writeErr.message);
-                }
-            }
+            giveUpError.responseFailureCode = error.responseFailureCode || 'UPSTREAM_RESPONSE_FAILURE';
+            await writeStreamTerminalError(giveUpError, 502);
             responseClosed = true;
             return;
         }
@@ -1538,7 +1577,7 @@ export async function handleStreamRequest(res, service, model, requestBody, from
         
         // 凭证已被标记为不健康后，尝试切换到新凭证重试
         // 不再依赖状态码判断，只要凭证被标记不健康且可以重试，就尝试切换
-        if (credentialMarkedUnhealthy && quotaHasAlternate && currentRetry < maxRetries && providerPoolManager && CONFIG) {
+        if (!error.stopCredentialRetry && credentialMarkedUnhealthy && quotaHasAlternate && currentRetry < maxRetries && providerPoolManager && CONFIG) {
             // 额度耗尽已经知道要换号，不再随机空等。其它凭证切换仍保留 10 秒内抖动。
             const randomDelay = cooldown.quotaExhausted ? 0 : Math.floor(Math.random() * 10000);
             logger.info(`[Stream Retry] Credential marked unhealthy. Waiting ${randomDelay}ms before retry ${currentRetry + 1}/${maxRetries} with different credential...`);
@@ -1565,6 +1604,8 @@ export async function handleStreamRequest(res, service, model, requestBody, from
                         maxRetries,
                         clientDisconnected,  // 传递断开状态
                         anyDataSent,         // 传递数据发送状态
+                        streamHeadersSent,   // 传递响应头发送状态
+                        nextResponseSequenceNumberRef,
                         claudeStreamState
                     };
                     
@@ -1591,16 +1632,8 @@ export async function handleStreamRequest(res, service, model, requestBody, from
             }
         }
 
-        // 使用新方法创建符合 fromProvider 格式的流式错误响应
-        const errorPayload = createStreamErrorResponse(error, fromProvider, nextResponseSequenceNumber);
-        if (!clientDisconnected.value && !res.writableEnded) {
-            try {
-                res.write(errorPayload);
-                res.end();
-            } catch (writeErr) {
-                logger.error('[Stream] Failed to write error response:', writeErr.message);
-            }
-        }
+        // 未提交 SSE 头时返回规范的 HTTP 状态码 + JSON 错误体；已提交则写 SSE error 帧。
+        await writeStreamTerminalError(error, 500);
         responseClosed = true;
     } finally {
         // 单例转换器中的 Gemini → OpenAI 状态不能只依赖上游 finishReason 清理。
@@ -1622,9 +1655,10 @@ export async function handleStreamRequest(res, service, model, requestBody, from
             res.off('error', onClientError);
         }
         
-        // 只在非重试或重试失败时才发送结束标记
-        // 如果是重试成功，递归调用会处理结束标记
-        if (!responseClosed && !clientDisconnected.value && !isRetry) {
+        // 只在非重试且已实际提交 SSE 流时才发送结束标记
+        // 如果重试在未发头阶段彻底失败，writeStreamTerminalError 已经通过 JSON 响应结束 res（res.writableEnded === true），
+        // 且 streamHeadersSent.value 为 false，绝不能再往未发头的响应里写 SSE [DONE]。
+        if (!responseClosed && !clientDisconnected.value && !isRetry && streamHeadersSent.value) {
             // 根据客户端协议发送相应的流式结束标记
             const clientProtocol = getProtocolPrefix(fromProvider);
             if (!res.writableEnded) {
@@ -1747,7 +1781,16 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
         if (error.isRetryableUpstreamResponseFailure || error.isEmptyUpstreamResponse) {
             const attemptsMade = retryContext?.responseFailureRetry ?? retryContext?.emptyResponseRetry ?? 0;
             const failureLabel = error.responseFailureLabel || 'upstream response failure';
-            const outcome = await resolveRetryableUpstreamResponse(CONFIG, model, attemptsMade, '[Unary Retry]', toProvider, failureLabel);
+            const failedResponseUuids = [...new Set([...(retryContext?.failedResponseUuids || []), pooluuid].filter(Boolean))];
+            const outcome = await resolveRetryableUpstreamResponse(
+                CONFIG,
+                model,
+                attemptsMade,
+                '[Unary Retry]',
+                toProvider,
+                failureLabel,
+                failedResponseUuids
+            );
 
             if (outcome.retry) {
                 const { result, responseFailureRetry } = outcome;
@@ -1756,7 +1799,8 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
                     CONFIG,
                     currentRetry,
                     maxRetries,
-                    responseFailureRetry
+                    responseFailureRetry,
+                    failedResponseUuids
                 };
 
                 return await handleUnaryRequest(
@@ -1777,6 +1821,7 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
 
             const giveUpError = new Error(`${toProvider} upstream response failed with ${failureLabel} after ${attemptsMade} retr${attemptsMade === 1 ? 'y' : 'ies'} using the same request. Please try again, or /clear your session if this keeps happening.`);
             giveUpError.status = 502;
+            giveUpError.responseFailureCode = error.responseFailureCode || 'UPSTREAM_RESPONSE_FAILURE';
             const errorResponse = createErrorResponse(giveUpError, fromProvider);
             await handleUnifiedResponse(res, JSON.stringify(errorResponse), false, 502);
             return;
@@ -1826,7 +1871,7 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
         
         // 凭证已被标记为不健康后，尝试切换到新凭证重试
         // 不再依赖状态码判断，只要凭证被标记不健康且可以重试，就尝试切换
-        if (credentialMarkedUnhealthy && quotaHasAlternate && currentRetry < maxRetries && providerPoolManager && CONFIG) {
+        if (!error.stopCredentialRetry && credentialMarkedUnhealthy && quotaHasAlternate && currentRetry < maxRetries && providerPoolManager && CONFIG) {
             const randomDelay = cooldown.quotaExhausted ? 0 : Math.floor(Math.random() * 10000);
             logger.info(`[Unary Retry] Credential marked unhealthy. Waiting ${randomDelay}ms before retry ${currentRetry + 1}/${maxRetries} with different credential...`);
             if (randomDelay > 0) await new Promise(resolve => setTimeout(resolve, randomDelay));
@@ -1944,19 +1989,20 @@ export async function handleModelListRequest(req, res, service, endpointType, CO
                 return {
                     models: models.map(modelId => {
                         const customConfig = getCustomModelConfig(modelId, providerType);
+                        const modelSpec = getModelDefaultSpec(customConfig?.actualModel || modelId, providerType);
                         const modelResponse = {
                             name: `models/${modelId}`,
                             baseModelId: modelId,
                             version: 'v1',
                             displayName: modelId,
                             description: `Model ${modelId} provided by ${providerType}`,
+                            inputTokenLimit: customConfig?.contextLength || modelSpec.contextLength,
+                            outputTokenLimit: customConfig?.maxTokens || modelSpec.maxOutputTokens,
                             supportedGenerationMethods: ['generateContent', 'countTokens']
                         };
                         
-                        if (customConfig) {
-                            if (customConfig.contextLength) modelResponse.inputTokenLimit = customConfig.contextLength;
-                            if (customConfig.maxTokens) modelResponse.outputTokenLimit = customConfig.maxTokens;
-                            if (customConfig.description) modelResponse.description = customConfig.description;
+                        if (customConfig?.description) {
+                            modelResponse.description = customConfig.description;
                         }
                         
                         return modelResponse;
@@ -2124,8 +2170,20 @@ export async function handleContentGenerationRequest(req, res, service, endpoint
     }
 
     // 1. Convert request body from client format to backend format, if necessary.
-    // 使用浅拷贝以避免直接变异 originalRequestBody，保持原始数据的纯净性以供后续钩子使用
-    let processedRequestBody = { ...originalRequestBody };
+    // 转换和系统提示词处理可能修改嵌套消息，保留独立的原始请求供监控使用。
+    let processedRequestBody = structuredClone(originalRequestBody);
+    const targetProtocol = getProtocolPrefix(toProvider);
+    const promptProtocol = targetProtocol === MODEL_PROTOCOL_PREFIX.FORWARD ? fromProvider : targetProtocol;
+    const replacementRules = CONFIG.SYSTEM_PROMPT_REPLACEMENTS;
+
+    // Remove old prompts before any converter can turn them into ordinary conversation text.
+    const overwritePrompt = CONFIG.SYSTEM_PROMPT_MODE === 'overwrite' &&
+        CONFIG.SYSTEM_PROMPT_FILE_PATH && CONFIG.SYSTEM_PROMPT_CONTENT != null;
+    if (overwritePrompt && fromProvider !== promptProtocol) {
+        clearRequestSystemPrompts(processedRequestBody, fromProvider);
+    } else if (targetProtocol === MODEL_PROTOCOL_PREFIX.GROK) {
+        replaceRequestSystemPrompts(processedRequestBody, fromProvider, replacementRules);
+    }
 
     // 将 _monitorRequestId 注入到 requestBody 中，以便在 service 内部访问
     if (CONFIG._monitorRequestId) {
@@ -2159,8 +2217,11 @@ export async function handleContentGenerationRequest(req, res, service, endpoint
         processedRequestBody.endpoint = requestPath;
     }
 
-    // 3. Apply system prompt from file if configured.
-    processedRequestBody = await _applySystemPromptFromFile(CONFIG, processedRequestBody, toProvider);
+    // 3. Merge the optional file prompt, then apply replacement rules independently of the file.
+    processedRequestBody = await _applySystemPromptFromFile(CONFIG, processedRequestBody, promptProtocol);
+    if (targetProtocol !== MODEL_PROTOCOL_PREFIX.GROK) {
+        replaceRequestSystemPrompts(processedRequestBody, promptProtocol, replacementRules);
+    }
     await _manageSystemPrompt(processedRequestBody, toProvider);
 
     // 4. Log the incoming prompt (after potential conversion to the backend's format).
@@ -2251,6 +2312,7 @@ export function extractPromptText(requestBody, provider) {
 function _applyCustomModelParameters(requestBody, customConfig, provider) {
     const protocol = getProtocolPrefix(provider);
     const hasConfiguredValue = (value) => value !== undefined && value !== null;
+    const modelSpec = getModelDefaultSpec(customConfig.actualModel || requestBody.model, provider);
 
     // 参数映射表
     const mappings = {
@@ -2286,8 +2348,43 @@ function _applyCustomModelParameters(requestBody, customConfig, provider) {
         logger.debug(`[Custom Model] Applied nested parameter ${path}=${value}`);
     };
 
-    // 应用配置
+    // Claude 新模型可能禁用采样参数，Claude 4.5/4.6 则要求 temperature 与 top_p 互斥。
+    // 自定义值优先于客户端值：只配置其中一个时，移除冲突的另一个参数。
+    if (protocol === MODEL_PROTOCOL_PREFIX.CLAUDE) {
+        const hasCustomTemperature = hasConfiguredValue(customConfig.temperature);
+        const hasCustomTopP = hasConfiguredValue(customConfig.topP);
+
+        if (modelSpec.supportsTemperature === false) {
+            delete requestBody.temperature;
+        } else if (hasCustomTemperature) {
+            requestBody.temperature = customConfig.temperature;
+            logger.debug(`[Custom Model] Applied temperature=${customConfig.temperature} to Claude request`);
+        }
+
+        if (modelSpec.supportsTopP === false) {
+            delete requestBody.top_p;
+        } else if (hasCustomTopP && !(modelSpec.mutuallyExclusiveSampling && hasCustomTemperature)) {
+            requestBody.top_p = customConfig.topP;
+            logger.debug(`[Custom Model] Applied topP=${customConfig.topP} to Claude request`);
+        }
+
+        if (modelSpec.mutuallyExclusiveSampling) {
+            if (hasCustomTemperature) {
+                delete requestBody.top_p;
+            } else if (hasCustomTopP) {
+                delete requestBody.temperature;
+            } else if (requestBody.temperature !== undefined && requestBody.top_p !== undefined) {
+                delete requestBody.top_p;
+            }
+        }
+    }
+
+    // 应用其余配置。Claude 的采样参数已在上方按模型约束处理。
     Object.keys(mappings).forEach(key => {
+        if (protocol === MODEL_PROTOCOL_PREFIX.CLAUDE && (key === 'temperature' || key === 'topP')) {
+            return;
+        }
+
         const value = customConfig[key];
         const targetPath = mappings[key][protocol];
         
